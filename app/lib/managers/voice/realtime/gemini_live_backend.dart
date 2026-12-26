@@ -24,6 +24,7 @@ class GeminiLiveBackend implements RealtimeBackend {
     this.log,
     this.readyTimeout = const Duration(seconds: 10),
     this.speakerInSetup = false,
+    this.allowToolImages = true,
   }) : _connector = connector ?? connectRealtimeSocket;
 
   final RealtimeConfig config;
@@ -33,6 +34,21 @@ class GeminiLiveBackend implements RealtimeBackend {
   /// there ([RealtimeStart.speaker]): the Vercel AI Gateway takes no note
   /// mid-conversation ([speaker]) for Gemini.
   final bool speakerInSetup;
+
+  /// Gemini's shared FunctionResponse schema supports multimodal parts.
+  /// Live runtime support still needs a provider smoke test; the image
+  /// is kept in its corresponding tool response, not an unordered
+  /// realtime video side stream. The gateway cannot carry these parts.
+  final bool allowToolImages;
+  int _imageSequence = 0;
+
+  bool get _supportsToolImages {
+    final model = config.effectiveModel.toLowerCase();
+    return allowToolImages &&
+        (model.startsWith('gemini-3') ||
+            model.startsWith('gemini-4') ||
+            model.startsWith('gemini-live-1'));
+  }
 
   final RealtimeConnector _connector;
   final void Function(String line)? log;
@@ -617,16 +633,17 @@ class GeminiLiveBackend implements RealtimeBackend {
     // Gemini waits for the output of every call it did not take back, the
     // one that ends the conversation too: without it the turn never
     // completes.
-    final responses = [
+    final delivered = [
       for (final result in results)
-        if (result != null && !_cancelled.remove(result.id)) result.response,
+        if (result != null && !_cancelled.remove(result.id)) result,
     ];
+    final responses = [for (final result in delivered) result.response];
     if (responses.isNotEmpty) {
       _send({
         'toolResponse': {'functionResponses': responses},
       });
     }
-    if (results.any((result) => result?.endConversation ?? false)) {
+    if (delivered.any((result) => result.endConversation)) {
       _emit(const RealtimeEndRequested());
     }
   }
@@ -645,17 +662,39 @@ class GeminiLiveBackend implements RealtimeBackend {
       // One call that throws must not keep the others' outputs back.
       output = RealtimeToolOutput(jsonEncode({'error': '$e'}), error: true);
     }
+    if (output.images.isNotEmpty && !_supportsToolImages) {
+      output = RealtimeToolOutput.unsupportedImages;
+    }
     if (output.error) {
       log?.call('tool $display failed: ${realtimeLogText(output.text)}');
     }
     if (_closing) return null;
     _emit(RealtimeToolActivity(display, done: true, error: output.error));
+    final imageBatch = output.images.isEmpty ? 0 : ++_imageSequence;
     return (
       id: id,
       response: {
         if (id.isNotEmpty) 'id': id,
         'name': name,
-        'response': {output.error ? 'error' : 'result': output.text},
+        'response': {
+          output.error ? 'error' : 'result': output.text,
+          if (!output.error && output.images.isNotEmpty)
+            'images': [
+              for (var i = 0; i < output.images.length; i++)
+                {r'$ref': 'tool-image-$imageBatch-${i + 1}'},
+            ],
+        },
+        if (!output.error && output.images.isNotEmpty)
+          'parts': [
+            for (var i = 0; i < output.images.length; i++)
+              {
+                'inlineData': {
+                  'mimeType': output.images[i].mimeType,
+                  'data': output.images[i].data,
+                  'displayName': 'tool-image-$imageBatch-${i + 1}',
+                },
+              },
+          ],
       },
       endConversation: output.endConversation,
     );
