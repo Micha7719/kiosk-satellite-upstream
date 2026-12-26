@@ -32,11 +32,21 @@ class RealtimeToolOutput {
     this.text, {
     this.error = false,
     this.endConversation = false,
+    this.images = const [],
   });
 
   /// Handed to the model as the call's output.
   final String text;
   final bool error;
+
+  /// These are never interpolated into the text or diagnostic logs.
+  final List<McpImage> images;
+
+  static const unsupportedImages = RealtimeToolOutput(
+    'This realtime provider or model does not support image tool results. '
+    'No image was delivered; do not describe an earlier image as current.',
+    error: true,
+  );
 
   /// The model asked to end the conversation.
   final bool endConversation;
@@ -239,7 +249,11 @@ class McpToolbox implements RealtimeToolbox {
   ) async {
     try {
       final result = await _client.callTool(original, args);
-      return RealtimeToolOutput(result.text, error: result.error);
+      return RealtimeToolOutput(
+        result.text,
+        error: result.error,
+        images: result.images,
+      );
     } on TimeoutException {
       return RealtimeToolOutput(
         jsonEncode({'error': 'Home Assistant did not answer in time'}),
