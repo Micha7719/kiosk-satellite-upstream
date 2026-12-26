@@ -18,11 +18,52 @@ class McpTool {
   final Map<String, Object?> inputSchema;
 }
 
-/// What a tool call came back with: its text, and whether the server
-/// flagged it as an error.
+/// A bounded inline MCP image. No URL downloads or image data in logs.
+class McpImage {
+  const McpImage({required this.mimeType, required this.data});
+
+  final String mimeType;
+  final String data;
+
+  static const maxBytes = 1024 * 1024;
+  static const maxCount = 4;
+  static const maxEncodedLength = ((maxBytes + 2) ~/ 3) * 4;
+
+  static McpImage? parse(Map item) {
+    final mime = item['mimeType'];
+    final data = item['data'];
+    if (mime != 'image/jpeg' && mime != 'image/png') return null;
+    if (data is! String || data.isEmpty || data.length > maxEncodedLength) {
+      return null;
+    }
+    try {
+      final bytes = base64Decode(data);
+      if (bytes.length > maxBytes) return null;
+      final valid = mime == 'image/jpeg'
+          ? bytes.length >= 5 &&
+              bytes[0] == 0xff &&
+              bytes[1] == 0xd8 &&
+              bytes[2] == 0xff &&
+              bytes[bytes.length - 2] == 0xff &&
+              bytes.last == 0xd9
+          : bytes.length >= 8 &&
+              const [137, 80, 78, 71, 13, 10, 26, 10].asMap().entries.every(
+                (entry) => bytes[entry.key] == entry.value,
+              );
+      if (!valid) return null;
+      return McpImage(mimeType: mime as String, data: base64Encode(bytes));
+    } on FormatException {
+      return null;
+    }
+  }
+}
+
+/// What a tool call came back with: its text, optional inline images,
+/// and whether the server flagged it as an error.
 class McpResult {
-  const McpResult(this.text, {this.error = false});
+  const McpResult(this.text, {this.error = false, this.images = const []});
   final String text;
+  final List<McpImage> images;
   final bool error;
 }
 
@@ -252,15 +293,35 @@ class McpClient {
       result = await call(arguments);
     }
     final parts = <String>[];
+    final images = <McpImage>[];
+    var imageSize = 0;
+    final error = result['isError'] == true;
     final content = result['content'];
     if (content is List) {
       for (final item in content) {
-        if (item is Map && item['type'] == 'text') parts.add('${item['text']}');
+        if (item is! Map) continue;
+        if (item['type'] == 'text') parts.add('${item['text']}');
+        if (item['type'] != 'image' || error) continue;
+        final image = McpImage.parse(item);
+        if (image == null ||
+            images.length >= McpImage.maxCount ||
+            imageSize + image.data.length > McpImage.maxEncodedLength) {
+          return const McpResult(
+            'Tool returned an invalid, unsupported or oversized image. No image was forwarded.',
+            error: true,
+          );
+        }
+        imageSize += image.data.length;
+        images.add(image);
       }
     }
     final structured = result['structuredContent'];
     if (parts.isEmpty && structured != null) parts.add(jsonEncode(structured));
-    return McpResult(parts.join('\n'), error: result['isError'] == true);
+    return McpResult(
+      parts.join('\n'),
+      error: error,
+      images: List.unmodifiable(images),
+    );
   }
 
   /// Which of the kiosk's [added] arguments the call was refused for
